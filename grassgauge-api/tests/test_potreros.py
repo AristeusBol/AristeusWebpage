@@ -1,7 +1,10 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 from jose import jwt
+from sqlalchemy.exc import IntegrityError
 
 from api.main import app
 from tests.conftest import auth_headers
@@ -171,10 +174,17 @@ def test_crear_potrero_area_minima_400_sin_insert():
     conn_b.execute.assert_not_called()
 
 
-def test_crear_potrero_duplicado_409():
-    from sqlalchemy.exc import IntegrityError
+def _orig_unique(constraint="uq_potreros_usuario_finca_nombre"):
+    return SimpleNamespace(
+        pgcode="23505", sqlstate="23505",
+        diag=SimpleNamespace(constraint_name=constraint),
+    )
 
-    eng, conn_v, conn_b = _mock_crear(insert_error=IntegrityError("INSERT", {}, Exception("dup")))
+
+def test_crear_potrero_duplicado_409():
+    eng, conn_v, conn_b = _mock_crear(
+        insert_error=IntegrityError("INSERT", {}, _orig_unique())
+    )
     with patch("api.routers.potreros.engine", eng):
         resp = client.post(
             "/api/potreros",
@@ -182,3 +192,135 @@ def test_crear_potrero_duplicado_409():
             headers=auth_headers(1),
         )
     assert resp.status_code == 409
+
+
+def test_crear_potrero_error_no_unico_no_es_409():
+    orig = SimpleNamespace(
+        pgcode="23503", sqlstate="23503",
+        diag=SimpleNamespace(constraint_name="potreros_finca_fkey"),
+    )
+    eng, conn_v, conn_b = _mock_crear(insert_error=IntegrityError("INSERT", {}, orig))
+    with patch("api.routers.potreros.engine", eng):
+        resp = TestClient(app, raise_server_exceptions=False).post(
+            "/api/potreros",
+            json={"nombre": "Lote N", "finca": "F", "geom": GEOM_OK},
+            headers=auth_headers(1),
+        )
+    assert resp.status_code == 500
+
+
+def test_es_violacion_unica():
+    from core.db import es_violacion_unica
+
+    uq = SimpleNamespace(
+        pgcode="23505",
+        diag=SimpleNamespace(constraint_name="uq_x"),
+    )
+    assert es_violacion_unica(IntegrityError("INSERT", {}, uq)) is True
+    assert es_violacion_unica(IntegrityError("INSERT", {}, uq), "uq_x") is True
+    assert es_violacion_unica(IntegrityError("INSERT", {}, uq), "uq_y") is False
+    otro = SimpleNamespace(
+        pgcode="23503",
+        diag=SimpleNamespace(constraint_name="uq_x"),
+    )
+    assert es_violacion_unica(IntegrityError("INSERT", {}, otro)) is False
+    p3 = SimpleNamespace(
+        sqlstate="23505",
+        diag=SimpleNamespace(constraint_name="uq_x"),
+    )
+    assert es_violacion_unica(IntegrityError("INSERT", {}, p3), "uq_x") is True
+    assert es_violacion_unica(Exception("x")) is False
+
+
+def _mock_begin():
+    conn = MagicMock()
+    eng = MagicMock()
+    eng.begin.return_value.__enter__.return_value = conn
+    return eng, conn
+
+
+def _result(row):
+    m = MagicMock()
+    m.fetchone.return_value = row
+    return m
+
+
+def test_actualizar_potrero_nombre_ok_usa_returning():
+    row = MagicMock(id=1, nombre="Nuevo", finca="F", area_ha=12.5)
+    eng, conn = _mock_begin()
+    conn.execute.side_effect = [_result(MagicMock(id=1)), _result(row)]
+    with patch("api.routers.potreros.engine", eng):
+        resp = client.patch("/api/potreros/1", json={"nombre": "Nuevo"},
+                            headers=auth_headers(1))
+    assert resp.status_code == 200
+    assert resp.json() == {"id": 1, "nombre": "Nuevo", "finca": "F", "area_ha": 12.5}
+    assert conn.execute.call_count == 2
+    sql_update = str(conn.execute.call_args_list[1][0][0])
+    assert "RETURNING" in sql_update
+
+
+def test_actualizar_potrero_inexistente_404():
+    eng, conn = _mock_begin()
+    conn.execute.side_effect = [_result(None)]
+    with patch("api.routers.potreros.engine", eng):
+        resp = client.patch("/api/potreros/1", json={"nombre": "Nuevo"},
+                            headers=auth_headers(1))
+    assert resp.status_code == 404
+    assert conn.execute.call_count == 1
+
+
+def test_actualizar_potrero_sin_fila_404():
+    eng, conn = _mock_begin()
+    conn.execute.side_effect = [_result(MagicMock(id=1)), _result(None)]
+    with patch("api.routers.potreros.engine", eng):
+        resp = client.patch("/api/potreros/1", json={"nombre": "Nuevo"},
+                            headers=auth_headers(1))
+    assert resp.status_code == 404
+
+
+def test_actualizar_potrero_duplicado_409():
+    eng, conn = _mock_begin()
+    conn.execute.side_effect = [
+        _result(MagicMock(id=1)),
+        IntegrityError("UPDATE", {}, _orig_unique()),
+    ]
+    with patch("api.routers.potreros.engine", eng):
+        resp = client.patch("/api/potreros/1", json={"nombre": "Nuevo"},
+                            headers=auth_headers(1))
+    assert resp.status_code == 409
+
+
+def test_actualizar_potrero_error_no_unico_propaga():
+    from api.schemas import PotreroUpdate
+    from api.routers.potreros import actualizar_potrero
+
+    orig = SimpleNamespace(
+        pgcode="23503", sqlstate="23503",
+        diag=SimpleNamespace(constraint_name="fk_otra"),
+    )
+    eng, conn = _mock_begin()
+    conn.execute.side_effect = [
+        _result(MagicMock(id=1)),
+        IntegrityError("UPDATE", {}, orig),
+    ]
+    with patch("api.routers.potreros.engine", eng):
+        with pytest.raises(IntegrityError):
+            actualizar_potrero(1, PotreroUpdate(nombre="X"), uid=1)
+
+
+def test_actualizar_potrero_geom_bloquea_potrero():
+    row = MagicMock(id=1, nombre="Lote N", finca="F", area_ha=5.0)
+    eng, conn = _mock_begin()
+    conn.execute.side_effect = [
+        _result(MagicMock(id=1)),
+        MagicMock(),  # pg_advisory_xact_lock
+        _result(MagicMock(valida=True, area_ha=5.0)),
+        _result(MagicMock(n=0)),
+        _result(row),
+    ]
+    with patch("api.routers.potreros.engine", eng):
+        resp = client.patch("/api/potreros/1", json={"geom": GEOM_OK},
+                            headers=auth_headers(1))
+    assert resp.status_code == 200
+    sqls = [str(c[0][0]) for c in conn.execute.call_args_list]
+    assert any("pg_advisory_xact_lock" in s for s in sqls)

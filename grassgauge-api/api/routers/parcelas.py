@@ -7,13 +7,15 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from api.schemas import ParcelaCreate, ParcelaUpdate
-from core.db import engine
+from core.db import engine, es_violacion_unica
 from core.seguridad import get_current_user_id
+from dominio.constantes import AREA_MIN_HA, FUERA_TOL_M2
 from dominio.stock import prorrateo as _prorrateo
 from repositorios import parcelas as repo
 from repositorios.parcelas import zonales_finca as _zonales_finca
 
 router = APIRouter(tags=["parcelas"])
+CONSTRAINT_NOMBRE_PARCELA = "uq_parcelas_usuario_potrero_nombre"
 
 
 def _potrero_o_404(conn, potrero_id, uid):
@@ -21,6 +23,24 @@ def _potrero_o_404(conn, potrero_id, uid):
     if not pot:
         raise HTTPException(status_code=404, detail=f"Potrero {potrero_id} no existe o no es tuyo")
     return pot
+
+
+def _preparar_geom_parcela(conn, gj, potrero_id, uid, excluir_id=None):
+    """Valida la geometría candidata y la devuelve recortada (GeoJSON texto)."""
+    chk = repo.validar_contenida(conn, gj, potrero_id, uid)
+    if not chk or not chk.valida:
+        raise HTTPException(status_code=400, detail="Geometría inválida (autointersección). Redibujá el polígono.")
+    if float(chk.fuera_m2 or 0) > FUERA_TOL_M2:
+        raise HTTPException(status_code=400, detail="La parcela debe estar dentro del potrero (se permite compartir borde).")
+    rec = repo.geometria_recortada(conn, gj, potrero_id, uid)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Potrero {potrero_id} no existe o no es tuyo")
+    gj_final = json.dumps(rec.geom_json) if rec.geom_json else gj
+    if float(rec.area_ha or 0) < AREA_MIN_HA:
+        raise HTTPException(status_code=400, detail="Muy poco: la parcela útil es menor a 0.01 ha (casi todo es exclusión). Dibujá más grande.")
+    if repo.hay_solape(conn, gj_final, potrero_id, uid, excluir_id=excluir_id):
+        raise HTTPException(status_code=409, detail="La parcela se solapa con otra parcela del potrero. Pegá el borde a la vecina.")
+    return gj_final
 
 
 def _feature_parcela(pa, finca, fecha_iso, calc=None, zonal=None):
@@ -150,34 +170,27 @@ def crear_parcela(
 ):
     """Crea una parcela dibujada dentro del potrero (nombre auto, recorte de exclusiones)."""
     gj = repo.geom_geojson_text(body.geom)
-    with engine.connect() as conn:
+    with engine.begin() as conn:
         pot = _potrero_o_404(conn, potrero_id, uid)
-        chk = repo.validar_contenida(conn, gj, potrero_id, uid)
-        if not chk or not chk.valida:
-            raise HTTPException(status_code=400, detail="Geometría inválida (autointersección). Redibujá el polígono.")
-        if float(chk.fuera_m2 or 0) > repo.FUERA_TOL_M2:
-            raise HTTPException(status_code=400, detail="La parcela debe estar dentro del potrero (se permite compartir borde).")
-        rec = repo.geometria_recortada(conn, gj, potrero_id, uid)
-        gj_final = json.dumps(rec.geom_json) if rec and rec.geom_json else gj
-        area_final = float(rec.area_ha or 0) if rec else float(chk.area_ha or 0)
-        if area_final < 0.01:
-            raise HTTPException(status_code=400, detail="Muy poco: la parcela útil es menor a 0.01 ha (casi todo es exclusión). Dibujá más grande.")
-        if repo.hay_solape(conn, gj_final, potrero_id, uid):
-            raise HTTPException(status_code=409, detail="La parcela se solapa con otra parcela del potrero. Pegá el borde a la vecina.")
+        repo.bloquear_potrero(conn, uid, potrero_id)
+        gj_final = _preparar_geom_parcela(conn, gj, potrero_id, uid)
         nombre = (body.nombre or "").strip() or repo.siguiente_nombre_parcela(conn, potrero_id, uid, pot.nombre)
-    try:
-        with engine.begin() as conn:
-            row = repo.insertar_parcela(conn, uid, potrero_id, nombre, body.estado, gj_final)
-    except IntegrityError:
-        # Carrera por el mismo nombre auto: reintentar con el siguiente hueco.
-        with engine.connect() as conn2:
-            nombre = repo.siguiente_nombre_parcela(conn2, potrero_id, uid, pot.nombre)
         try:
-            with engine.begin() as conn:
+            with conn.begin_nested():
                 row = repo.insertar_parcela(conn, uid, potrero_id, nombre, body.estado, gj_final)
-        except IntegrityError:
-            raise HTTPException(
-                status_code=409, detail=f"Ya existe una parcela '{nombre}' en este potrero")
+        except IntegrityError as e:
+            if not es_violacion_unica(e, CONSTRAINT_NOMBRE_PARCELA):
+                raise
+            # Carrera por el mismo nombre auto: reintentar con el siguiente hueco.
+            nombre = repo.siguiente_nombre_parcela(conn, potrero_id, uid, pot.nombre)
+            try:
+                with conn.begin_nested():
+                    row = repo.insertar_parcela(conn, uid, potrero_id, nombre, body.estado, gj_final)
+            except IntegrityError as e2:
+                if not es_violacion_unica(e2, CONSTRAINT_NOMBRE_PARCELA):
+                    raise
+                raise HTTPException(
+                    status_code=409, detail=f"Ya existe una parcela '{nombre}' en este potrero")
     return {
         "id": row.id, "potrero_id": potrero_id, "nombre": nombre,
         "estado": body.estado, "area_ha": float(row.area_ha),
@@ -214,49 +227,40 @@ def actualizar_parcela(
     uid: int = Depends(get_current_user_id),
 ):
     """Cambia estado / redibuja una parcela (el nombre es automático, no editable)."""
-    with engine.connect() as conn:
+    with engine.begin() as conn:
         pa = repo.obtener_parcela(conn, parcela_id, uid)
         if not pa:
             raise HTTPException(status_code=404, detail=f"Parcela {parcela_id} no existe o no es tuya")
-    if body.nombre is not None and body.nombre.strip() and body.nombre.strip() != pa.nombre:
-        raise HTTPException(status_code=400, detail="El nombre es automático (Potrero_N) y no se puede renombrar.")
-    gj_final = None
-    if body.geom is not None:
-        gj = repo.geom_geojson_text(body.geom)
-        with engine.connect() as conn:
-            chk = repo.validar_contenida(conn, gj, pa.potrero_id, uid)
-            if not chk or not chk.valida:
-                raise HTTPException(status_code=400, detail="Geometría inválida (autointersección)")
-            if float(chk.fuera_m2 or 0) > repo.FUERA_TOL_M2:
-                raise HTTPException(status_code=400, detail="La parcela debe estar dentro del potrero")
-            rec = repo.geometria_recortada(conn, gj, pa.potrero_id, uid)
-            gj_final = json.dumps(rec.geom_json) if rec and rec.geom_json else gj
-            if float(rec.area_ha or 0) < 0.01:
-                raise HTTPException(status_code=400, detail="Muy poco: la parcela útil es menor a 0.01 ha. Dibujá más grande.")
-            if repo.hay_solape(conn, gj_final, pa.potrero_id, uid, excluir_id=parcela_id):
-                raise HTTPException(status_code=409, detail="La nueva forma se solapa con otra parcela")
-    sets, params = [], {"id": parcela_id, "uid": uid}
-    if body.estado is not None:
-        sets.append("estado = :estado")
-        params["estado"] = body.estado
-    if gj_final is not None:
-        sets.append("geom = ST_SetSRID(ST_GeomFromGeoJSON(:gj), 4326)")
-        params["gj"] = gj_final
-    if not sets:
-        raise HTTPException(status_code=400, detail="Nada para actualizar")
-    try:
-        with engine.begin() as conn:
-            conn.execute(
-                text(f"UPDATE parcelas SET {', '.join(sets)} WHERE id=:id AND usuario_id=:uid"),
-                params,
-            )
-    except IntegrityError:
-        raise HTTPException(status_code=409, detail="Ya existe una parcela con ese nombre en el potrero")
-    with engine.connect() as conn:
-        pa2 = repo.obtener_parcela(conn, parcela_id, uid)
+        repo.bloquear_potrero(conn, uid, pa.potrero_id)
+        if body.nombre is not None and body.nombre.strip() and body.nombre.strip() != pa.nombre:
+            raise HTTPException(status_code=400, detail="El nombre es automático (Potrero_N) y no se puede renombrar.")
+        gj_final = None
+        if body.geom is not None:
+            gj = repo.geom_geojson_text(body.geom)
+            gj_final = _preparar_geom_parcela(conn, gj, pa.potrero_id, uid, excluir_id=parcela_id)
+        sets, params = [], {"id": parcela_id, "uid": uid}
+        if body.estado is not None:
+            sets.append("estado = :estado")
+            params["estado"] = body.estado
+        if gj_final is not None:
+            sets.append("geom = ST_SetSRID(ST_GeomFromGeoJSON(:gj), 4326)")
+            params["gj"] = gj_final
+        if not sets:
+            raise HTTPException(status_code=400, detail="Nada para actualizar")
+        row = conn.execute(
+            text(f"""
+                UPDATE parcelas SET {', '.join(sets)}
+                WHERE id = :id AND usuario_id = :uid
+                RETURNING id, potrero_id, nombre, estado,
+                          ST_Area(geom::geography) / 10000.0 AS area_ha
+            """),
+            params,
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Parcela {parcela_id} no existe o no es tuya")
     return {
-        "id": pa2.id, "potrero_id": pa2.potrero_id, "nombre": pa2.nombre,
-        "estado": pa2.estado, "area_ha": float(pa2.area_ha),
+        "id": row.id, "potrero_id": row.potrero_id, "nombre": row.nombre,
+        "estado": row.estado, "area_ha": float(row.area_ha),
     }
 
 
