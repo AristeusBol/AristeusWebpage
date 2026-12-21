@@ -8,11 +8,14 @@ from sqlalchemy.exc import IntegrityError
 
 from api.schemas import PotreroCreate, PotreroUpdate
 from core.config import UPLOAD_DIR
-from core.db import engine
+from core.db import engine, es_violacion_unica
 from core.seguridad import get_current_user_id
 from dominio.conversion import t_ha as _t_ha
 from dominio.constantes import AREA_MIN_HA
 from repositorios import potreros as repo_potreros
+from repositorios.parcelas import bloquear_potrero
+
+CONSTRAINT_NOMBRE_POTRERO = "uq_potreros_usuario_finca_nombre"
 
 router = APIRouter(prefix="/api/potreros", tags=["potreros"])
 # Rutas heredadas de calibración: conservan su tag para no alterar el OpenAPI.
@@ -171,7 +174,9 @@ def crear_potrero(
                 """),
                 {"uid": uid, "nombre": body.nombre, "finca": body.finca, "gj": gj},
             ).fetchone()
-    except IntegrityError:
+    except IntegrityError as e:
+        if not es_violacion_unica(e, CONSTRAINT_NOMBRE_POTRERO):
+            raise
         raise HTTPException(
             status_code=409,
             detail=f"Ya existe un potrero '{body.nombre}' en '{body.finca}'",
@@ -189,13 +194,6 @@ def actualizar_potrero(
     uid: int = Depends(get_current_user_id),
 ):
     """Renombra / redibuja la geometría de un potrero propio."""
-    with engine.connect() as conn:
-        existe = conn.execute(
-            text("SELECT id FROM potreros_base WHERE id=:pid AND usuario_id=:uid"),
-            {"pid": potrero_id, "uid": uid},
-        ).fetchone()
-    if not existe:
-        raise HTTPException(status_code=404, detail=f"Potrero {potrero_id} no existe o no es tuyo")
     sets = []
     params: dict = {"pid": potrero_id, "uid": uid}
     if body.nombre is not None:
@@ -205,13 +203,20 @@ def actualizar_potrero(
     if gj_cand is not None:
         sets.append("geom = ST_SetSRID(ST_GeomFromGeoJSON(:gj), 4326)")
         params["gj"] = gj_cand
-    if not sets:
-        raise HTTPException(status_code=400, detail="Nada para actualizar")
-    # Si cambia la geometría: validar la candidata ANTES de persistir.
-    # Antes se hacía UPDATE y luego se validaba, dejando geometrías
-    # inválidas guardadas si la validación fallaba.
-    if gj_cand is not None:
-        with engine.connect() as conn:
+    with engine.begin() as conn:
+        existe = conn.execute(
+            text("SELECT id FROM potreros_base WHERE id=:pid AND usuario_id=:uid"),
+            {"pid": potrero_id, "uid": uid},
+        ).fetchone()
+        if not existe:
+            raise HTTPException(status_code=404, detail=f"Potrero {potrero_id} no existe o no es tuyo")
+        if not sets:
+            raise HTTPException(status_code=400, detail="Nada para actualizar")
+        # Si cambia la geometría: validar la candidata ANTES de persistir.
+        # Antes se hacía UPDATE y luego se validaba, dejando geometrías
+        # inválidas guardadas si la validación fallaba.
+        if gj_cand is not None:
+            bloquear_potrero(conn, uid, potrero_id)
             chk_prev = _validar_geometria(conn, gj_cand)
             fuera_prev = conn.execute(
                 text("""
@@ -221,31 +226,31 @@ def actualizar_potrero(
                 """),
                 {"pid": potrero_id, "uid": uid, "gj": gj_cand},
             ).fetchone()
-        if not chk_prev.valida:
-            raise HTTPException(status_code=400, detail="Geometría inválida (autointersección)")
-        if float(chk_prev.area_ha or 0) < AREA_MIN_HA:
-            raise HTTPException(status_code=400, detail="Área mínima 0.01 ha. Dibujá un polígono más grande.")
-        if fuera_prev and int(fuera_prev.n or 0) > 0:
-            raise HTTPException(
-                status_code=400,
-                detail=f"El nuevo borde deja {int(fuera_prev.n)} parcela(s) fuera. Ajustá las parcelas primero.",
-            )
-    try:
-        with engine.begin() as conn:
-            conn.execute(
-                text(f"UPDATE potreros_base SET {', '.join(sets)} WHERE id=:pid AND usuario_id=:uid"),
+            if not chk_prev.valida:
+                raise HTTPException(status_code=400, detail="Geometría inválida (autointersección)")
+            if float(chk_prev.area_ha or 0) < AREA_MIN_HA:
+                raise HTTPException(status_code=400, detail="Área mínima 0.01 ha. Dibujá un polígono más grande.")
+            if fuera_prev and int(fuera_prev.n or 0) > 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"El nuevo borde deja {int(fuera_prev.n)} parcela(s) fuera. Ajustá las parcelas primero.",
+                )
+        try:
+            row = conn.execute(
+                text(f"""
+                    UPDATE potreros_base SET {', '.join(sets)}
+                    WHERE id=:pid AND usuario_id=:uid
+                    RETURNING id, nombre, finca,
+                              ST_Area(geom::geography)/10000.0 AS area_ha
+                """),
                 params,
-            )
-    except IntegrityError:
-        raise HTTPException(status_code=409, detail="Ya existe un potrero con ese nombre en la finca")
-    with engine.connect() as conn:
-        row = conn.execute(
-            text("""
-                SELECT id, nombre, finca, ST_Area(geom::geography)/10000.0 AS area_ha
-                FROM potreros_base WHERE id=:pid AND usuario_id=:uid
-            """),
-            {"pid": potrero_id, "uid": uid},
-        ).fetchone()
+            ).fetchone()
+        except IntegrityError as e:
+            if not es_violacion_unica(e, CONSTRAINT_NOMBRE_POTRERO):
+                raise
+            raise HTTPException(status_code=409, detail="Ya existe un potrero con ese nombre en la finca")
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Potrero {potrero_id} no existe o no es tuyo")
     return {"id": row.id, "nombre": row.nombre, "finca": row.finca, "area_ha": float(row.area_ha)}
 
 

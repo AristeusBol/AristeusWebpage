@@ -1,18 +1,24 @@
 """Acceso a datos de parcelas (hijas de potreros_base)."""
+import hashlib
 import json
 
 from sqlalchemy import text
 
-ESTADOS_VALIDOS = {"critico", "desarrollo", "optimo", "maduro", "pasado"}
+from dominio.constantes import SOLAPE_TOL_M2
+from dominio.stock import zonal_row_to_dict
 
-# Tolerancia de solape entre hermanas: intersección mayor a 1 m² se rechaza
-# (compartir borde exacto SÍ está permitido).
-SOLAPE_TOL_M2 = 1.0
 
-# Tolerancia de área fuera del potrero: el snap al borde puede dejar el
-# polígono unas fracciones de mm afuera por redondeo de coordenadas. Hasta
-# 1 m² se considera un borde compartido y se recorta; más, se rechaza.
-FUERA_TOL_M2 = 1.0
+def bloquear_potrero(conn, uid: int, potrero_id: int) -> None:
+    """Lock transaccional por potrero (se suelta solo al cerrar la transacción).
+
+    Serializa ediciones concurrentes de parcelas (y redibujados del potrero)
+    para que dos requests no pasen a la vez la validación de solape.
+    """
+    crudo = f"parcelas|{uid}|{potrero_id}"
+    clave = int.from_bytes(
+        hashlib.blake2b(crudo.encode(), digest_size=8).digest(), "big", signed=True
+    )
+    conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": clave})
 
 
 def geom_geojson_text(geom: dict) -> str:
