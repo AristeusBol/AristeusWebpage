@@ -3,6 +3,8 @@ import json
 
 from sqlalchemy import text
 
+from dominio.stock import zonal_row_to_dict
+
 ESTADOS_VALIDOS = {"critico", "desarrollo", "optimo", "maduro", "pasado"}
 
 # Tolerancia de solape entre hermanas: intersección mayor a 1 m² se rechaza
